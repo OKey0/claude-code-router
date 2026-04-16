@@ -9,6 +9,7 @@ export class StreamOptionsTransformer implements Transformer {
   ): Promise<UnifiedChatRequest> {
     if (!request.stream) return request;
     request.stream_options = {
+      ...(request.stream_options || {}),
       include_usage: true,
     };
     return request;

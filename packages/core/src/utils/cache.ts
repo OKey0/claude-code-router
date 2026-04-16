@@ -3,6 +3,13 @@
 export interface Usage {
   input_tokens: number;
   output_tokens: number;
+  cache_read_input_tokens?: number;
+  reasoning_tokens?: number;
+  output_tokens_details?: {
+    reasoning_tokens?: number;
+    [key: string]: any;
+  };
+  [key: string]: any;
 }
 
 class LRUCache<K, V> {

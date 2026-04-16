@@ -91,6 +91,10 @@ export interface UnifiedChatRequest {
   max_tokens?: number;
   temperature?: number;
   stream?: boolean;
+  stream_options?: {
+    include_usage?: boolean;
+    [key: string]: any;
+  };
   tools?: UnifiedTool[];
   tool_choice?:
     | "auto"

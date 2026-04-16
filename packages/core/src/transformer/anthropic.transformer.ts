@@ -183,6 +183,15 @@ export class AnthropicTransformer implements Transformer {
       max_tokens: request.max_tokens,
       temperature: request.temperature,
       stream: request.stream,
+      // OpenAI-compatible providers only return the final usage chunk in stream
+      // mode when include_usage is enabled. Set it by default here so callers
+      // do not have to remember to add an extra transformer in config.
+      stream_options: request.stream
+        ? {
+            ...(request.stream_options || {}),
+            include_usage: true,
+          }
+        : request.stream_options,
       tools: request.tools?.length
         ? this.convertAnthropicToolsToUnified(request.tools)
         : undefined,
@@ -253,6 +262,27 @@ export class AnthropicTransformer implements Transformer {
     }));
   }
 
+  private mapOpenAIUsageToAnthropic(usage?: any) {
+    const reasoningTokens =
+      usage?.completion_tokens_details?.reasoning_tokens ||
+      usage?.output_tokens_details?.reasoning_tokens ||
+      0;
+
+    return {
+      input_tokens:
+        (usage?.prompt_tokens || 0) -
+        (usage?.prompt_tokens_details?.cached_tokens || 0),
+      output_tokens: usage?.completion_tokens || 0,
+      cache_read_input_tokens:
+        usage?.prompt_tokens_details?.cached_tokens || 0,
+      // Keep both shapes for maximum downstream compatibility.
+      reasoning_tokens: reasoningTokens,
+      output_tokens_details: {
+        reasoning_tokens: reasoningTokens,
+      },
+    };
+  }
+
   private async convertOpenAIStreamToAnthropic(
     openaiStream: ReadableStream,
     context: TransformerContext
@@ -275,6 +305,10 @@ export class AnthropicTransformer implements Transformer {
         let isThinkingStarted = false;
         let contentIndex = 0;
         let currentContentBlockIndex = -1; // Track the current content block index
+        // State variables for reasoning_content processing
+        let reasoningContentBuffer = "";
+        let isReasoningContentStarted = false;
+        let isReasoningContentComplete = false;
 
         // 原子性的content block index分配函数
         const assignContentBlockIndex = (): number => {
@@ -348,11 +382,7 @@ export class AnthropicTransformer implements Transformer {
                         stop_reason: "end_turn",
                         stop_sequence: null,
                       },
-                      usage: {
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        cache_read_input_tokens: 0,
-                      },
+                      usage: this.mapOpenAIUsageToAnthropic(),
                     })}\n\n`
                   )
                 );
@@ -402,7 +432,7 @@ export class AnthropicTransformer implements Transformer {
             buffer = lines.pop() || "";
 
             for (const line of lines) {
-              if (isClosed || hasFinished) break;
+              if (isClosed) break;
 
               if (!line.startsWith("data:")) continue;
               const data = line.slice(5).trim();
@@ -413,6 +443,22 @@ export class AnthropicTransformer implements Transformer {
               });
 
               if (data === "[DONE]") {
+                continue;
+              }
+
+              // After finish_reason, only process usage chunks
+              if (hasFinished) {
+                try {
+                  const chunk = JSON.parse(data);
+                  if (chunk.usage) {
+                    if (stopReasonMessageDelta) {
+                      stopReasonMessageDelta.usage =
+                        this.mapOpenAIUsageToAnthropic(chunk.usage);
+                    }
+                  }
+                } catch (e) {
+                  // Ignore parse errors after finish_reason
+                }
                 continue;
               }
 
@@ -456,10 +502,7 @@ export class AnthropicTransformer implements Transformer {
                       model: model,
                       stop_reason: null,
                       stop_sequence: null,
-                      usage: {
-                        input_tokens: 0,
-                        output_tokens: 0,
-                      },
+                      usage: this.mapOpenAIUsageToAnthropic(),
                     },
                   };
 
@@ -481,27 +524,11 @@ export class AnthropicTransformer implements Transformer {
                         stop_reason: "end_turn",
                         stop_sequence: null,
                       },
-                      usage: {
-                        input_tokens:
-                          (chunk.usage?.prompt_tokens || 0) -
-                          (chunk.usage?.prompt_tokens_details?.cached_tokens ||
-                            0),
-                        output_tokens: chunk.usage?.completion_tokens || 0,
-                        cache_read_input_tokens:
-                          chunk.usage?.prompt_tokens_details?.cached_tokens ||
-                          0,
-                      },
+                      usage: this.mapOpenAIUsageToAnthropic(chunk.usage),
                     };
                   } else {
-                    stopReasonMessageDelta.usage = {
-                      input_tokens:
-                        (chunk.usage?.prompt_tokens || 0) -
-                        (chunk.usage?.prompt_tokens_details?.cached_tokens ||
-                          0),
-                      output_tokens: chunk.usage?.completion_tokens || 0,
-                      cache_read_input_tokens:
-                        chunk.usage?.prompt_tokens_details?.cached_tokens || 0,
-                    };
+                    stopReasonMessageDelta.usage =
+                      this.mapOpenAIUsageToAnthropic(chunk.usage);
                   }
                 }
                 if (!choice) {
@@ -589,8 +616,117 @@ export class AnthropicTransformer implements Transformer {
                   }
                 }
 
+                // Handle reasoning_content from OpenAI-compatible APIs
+                if (
+                  choice?.delta?.reasoning_content &&
+                  !isClosed &&
+                  !hasFinished
+                ) {
+                  // Only close the current block when reasoning starts for the first time.
+                  // Subsequent reasoning chunks should keep appending to the same thinking block.
+                  if (
+                    currentContentBlockIndex >= 0 &&
+                    !isReasoningContentStarted
+                  ) {
+                    const contentBlockStop = {
+                      type: "content_block_stop",
+                      index: currentContentBlockIndex,
+                    };
+                    safeEnqueue(
+                      encoder.encode(
+                        `event: content_block_stop\ndata: ${JSON.stringify(
+                          contentBlockStop
+                        )}\n\n`
+                      )
+                    );
+                    currentContentBlockIndex = -1;
+                  }
+
+                  // Start a single reasoning block and keep streaming deltas into it.
+                  if (!isReasoningContentComplete) {
+                    if (!isReasoningContentStarted) {
+                      const reasoningBlockIndex = assignContentBlockIndex();
+                      const contentBlockStart = {
+                        type: "content_block_start",
+                        index: reasoningBlockIndex,
+                        content_block: { type: "thinking", thinking: "" },
+                      };
+                      safeEnqueue(
+                        encoder.encode(
+                          `event: content_block_start\ndata: ${JSON.stringify(
+                            contentBlockStart
+                          )}\n\n`
+                        )
+                      );
+                      currentContentBlockIndex = reasoningBlockIndex;
+                      isReasoningContentStarted = true;
+                    }
+
+                    reasoningContentBuffer += choice.delta.reasoning_content;
+
+                    const reasoningChunk = {
+                      type: "content_block_delta",
+                      index: currentContentBlockIndex,
+                      delta: {
+                        type: "thinking_delta",
+                        thinking: choice.delta.reasoning_content,
+                      },
+                    };
+                    safeEnqueue(
+                      encoder.encode(
+                        `event: content_block_delta\ndata: ${JSON.stringify(
+                          reasoningChunk
+                        )}\n\n`
+                      )
+                    );
+                  }
+                }
+
                 if (choice?.delta?.content && !isClosed && !hasFinished) {
                   contentChunks++;
+
+                  // Close reasoning block if open when content starts
+                  if (
+                    reasoningContentBuffer &&
+                    isReasoningContentStarted &&
+                    !isReasoningContentComplete
+                  ) {
+                    isReasoningContentComplete = true;
+                    isReasoningContentStarted = false;
+                    if (currentContentBlockIndex >= 0) {
+                      // Add signature
+                      const signature = Date.now().toString();
+                      const signatureDelta = {
+                        type: "content_block_delta",
+                        index: currentContentBlockIndex,
+                        delta: {
+                          type: "signature_delta",
+                          signature: signature,
+                        },
+                      };
+                      safeEnqueue(
+                        encoder.encode(
+                          `event: content_block_delta\ndata: ${JSON.stringify(
+                            signatureDelta
+                          )}\n\n`
+                        )
+                      );
+
+                      // Close reasoning block
+                      const contentBlockStop = {
+                        type: "content_block_stop",
+                        index: currentContentBlockIndex,
+                      };
+                      safeEnqueue(
+                        encoder.encode(
+                          `event: content_block_stop\ndata: ${JSON.stringify(
+                            contentBlockStop
+                          )}\n\n`
+                        )
+                      );
+                      currentContentBlockIndex = -1;
+                    }
+                  }
 
                   // Close any previous content block if open and it's not a text content block
                   if (currentContentBlockIndex >= 0) {
@@ -895,20 +1031,12 @@ export class AnthropicTransformer implements Transformer {
                         stop_reason: anthropicStopReason,
                         stop_sequence: null,
                       },
-                      usage: {
-                        input_tokens:
-                          (chunk.usage?.prompt_tokens || 0) -
-                          (chunk.usage?.prompt_tokens_details?.cached_tokens ||
-                            0),
-                        output_tokens: chunk.usage?.completion_tokens || 0,
-                        cache_read_input_tokens:
-                          chunk.usage?.prompt_tokens_details?.cached_tokens ||
-                          0,
-                      },
+                      usage: this.mapOpenAIUsageToAnthropic(chunk.usage),
                     };
                   }
 
-                  break;
+                  // Mark as finished but continue processing to catch usage chunks
+                  hasFinished = true;
                 }
               } catch (parseError: any) {
                 this.logger?.error(
@@ -1024,6 +1152,13 @@ export class AnthropicTransformer implements Transformer {
           signature: (choice.message as any).thinking.signature,
         });
       }
+      // Handle reasoning_content from OpenAI-compatible APIs
+      if ((choice.message as any)?.reasoning_content) {
+        content.push({
+          type: "thinking",
+          thinking: (choice.message as any).reasoning_content,
+        });
+      }
       const result = {
         id: openaiResponse.id,
         type: "message",
@@ -1041,14 +1176,7 @@ export class AnthropicTransformer implements Transformer {
             ? "stop_sequence"
             : "end_turn",
         stop_sequence: null,
-        usage: {
-          input_tokens:
-            (openaiResponse.usage?.prompt_tokens || 0) -
-            (openaiResponse.usage?.prompt_tokens_details?.cached_tokens || 0),
-          output_tokens: openaiResponse.usage?.completion_tokens || 0,
-          cache_read_input_tokens:
-            openaiResponse.usage?.prompt_tokens_details?.cached_tokens || 0,
-        },
+        usage: this.mapOpenAIUsageToAnthropic(openaiResponse.usage),
       };
       this.logger.debug(
         {
